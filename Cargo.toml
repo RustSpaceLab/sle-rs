@@ -1,0 +1,14 @@
+[workspace]
+members = ["crates/sle-core", "crates/sle-bridge"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+authors = ["Maciej Myszkiewicz <mmyszkiewicz@bwcoders.com>"]
+repository = "https://github.com/RustSpaceLab/sle-rs"
+homepage = "https://altanix.dev/mission-demo/"
+keywords = ["ccsds", "sle", "space", "aerospace", "asn1"]
+categories = ["aerospace", "network-programming", "encoding"]
