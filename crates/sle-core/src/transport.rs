@@ -250,6 +250,26 @@ fn verify_incoming_creds(auth: Option<&AuthConfig>, creds: &Credentials) -> Resu
     }
 }
 
+#[cold]
+fn peer_abort_err(abort: PeerAbort) -> SleError {
+    SleError::PeerAbort {
+        diagnostic: format!("{:?}", abort.diagnostic),
+    }
+}
+
+#[cold]
+fn rejected_err(operation: &'static str, diag: Diagnostic) -> SleError {
+    SleError::Rejected {
+        operation,
+        diagnostic: format!("{diag:?}"),
+    }
+}
+
+#[cold]
+fn unexpected_pdu_err<T: core::fmt::Debug>(expected: &'static str, actual: &T) -> SleError {
+    SleError::invalid_ber(format!("expected {expected}, got {actual:?}"))
+}
+
 fn check_bind_invocation(
     expected_service: ServiceType,
     cfg: &SessionConfig,
@@ -415,23 +435,12 @@ impl RafUserSession {
                 RafPdu::StopReturn(ret) => {
                     return match ret.result {
                         Ok(()) => self.state.on_stop_return(true),
-                        Err(diag) => Err(SleError::Rejected {
-                            operation: "RAF STOP",
-                            diagnostic: format!("{diag:?}"),
-                        }),
+                        Err(diag) => Err(rejected_err("RAF STOP", diag)),
                     };
                 }
                 RafPdu::TransferData(_) | RafPdu::SyncNotify(_) | RafPdu::StatusReport(_) => {}
-                RafPdu::Common(CommonPdu::PeerAbort(a)) => {
-                    return Err(SleError::PeerAbort {
-                        diagnostic: format!("{:?}", a.diagnostic),
-                    });
-                }
-                other => {
-                    return Err(SleError::invalid_ber(format!(
-                        "expected RAF-STOP-RETURN, got {other:?}"
-                    )));
-                }
+                RafPdu::Common(CommonPdu::PeerAbort(a)) => return Err(peer_abort_err(a)),
+                other => return Err(unexpected_pdu_err("RAF-STOP-RETURN", &other)),
             }
         }
     }
@@ -755,18 +764,11 @@ impl RcfUserSession {
                 RcfPdu::StopReturn(ret) => {
                     return match ret.result {
                         Ok(()) => self.state.on_stop_return(true),
-                        Err(diag) => Err(SleError::Rejected {
-                            operation: "RCF STOP",
-                            diagnostic: format!("{diag:?}"),
-                        }),
+                        Err(diag) => Err(rejected_err("RCF STOP", diag)),
                     };
                 }
                 RcfPdu::TransferData(_) | RcfPdu::StatusReport(_) => {}
-                other => {
-                    return Err(SleError::invalid_ber(format!(
-                        "expected RCF-STOP-RETURN, got {other:?}"
-                    )));
-                }
+                other => return Err(unexpected_pdu_err("RCF-STOP-RETURN", &other)),
             }
         }
     }
@@ -1068,20 +1070,13 @@ impl CltuUserSession {
             match CltuPdu::decode(self.transport.recv_pdu_bytes()?)? {
                 CltuPdu::TransferDataReturn(ret) => {
                     if let Err(diag) = ret.result {
-                        return Err(SleError::Rejected {
-                            operation: "F-CLTU TRANSFER-DATA",
-                            diagnostic: format!("{diag:?}"),
-                        });
+                        return Err(rejected_err("F-CLTU TRANSFER-DATA", diag));
                     }
                     self.next_cltu_id = ret.cltu_identification;
                     return Ok(ret);
                 }
                 CltuPdu::AsyncNotify(_) | CltuPdu::StatusReport(_) => {}
-                other => {
-                    return Err(SleError::invalid_ber(format!(
-                        "expected CLTU-TRANSFER-DATA-RETURN, got {other:?}"
-                    )));
-                }
+                other => return Err(unexpected_pdu_err("CLTU-TRANSFER-DATA-RETURN", &other)),
             }
         }
     }

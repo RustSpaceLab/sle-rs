@@ -193,6 +193,13 @@ fn run_raf_provider(
     }
 }
 
+#[cold]
+fn peer_abort_err(abort: sle_core::PeerAbort) -> SleError {
+    SleError::PeerAbort {
+        diagnostic: format!("{:?}", abort.diagnostic),
+    }
+}
+
 fn run_raf_user(
     connect: &str,
     udp_out: &str,
@@ -213,9 +220,7 @@ fn run_raf_user(
                 let _ = udp.send_to(&td.data, udp_out)?;
             }
             RafPdu::Common(CommonPdu::PeerAbort(a)) => {
-                return Err(SleError::PeerAbort {
-                    diagnostic: format!("{:?}", a.diagnostic),
-                });
+                return Err(peer_abort_err(a));
             }
             _ => {}
         }
