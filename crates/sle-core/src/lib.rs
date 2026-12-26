@@ -6,6 +6,7 @@
 //! - **ISP-1** (`CCSDS 913.1-B-2`) authentication with pure-Rust FIPS 180-4 SHA-1 and SHA-256
 //! - **RAF** (`CCSDS 911.1-B-4`) Return All Frames PDUs and state machines
 //! - **RCF** (`CCSDS 911.2-B-3`) Return Channel Frames PDUs, `GlobalVcId` filtering, and state machines
+//! - **ROCF** (`CCSDS 911.5-B-3`) Return Operational Control Fields PDUs, filtering, and state machines
 //! - **F-CLTU** (`CCSDS 912.1-B-4`) Forward CLTU PDUs and state machines
 //! - Synchronous `std::net` TCP provider and user session engines
 
@@ -27,6 +28,7 @@ pub mod common;
 pub mod error;
 pub mod raf;
 pub mod rcf;
+pub mod rocf;
 pub mod tml;
 pub mod transport;
 
@@ -54,6 +56,11 @@ pub use rcf::{
     RcfStatusReportInvocation, RcfStopInvocation, RcfStopReturn, RcfTransferDataInvocation,
     RcfUserState,
 };
+pub use rocf::{
+    OCF_LEN, RocfControlWordType, RocfPdu, RocfProviderState, RocfStartInvocation, RocfStartReturn,
+    RocfState, RocfStatusReportInvocation, RocfStopInvocation, RocfStopReturn,
+    RocfTransferDataInvocation, RocfUpdateMode, RocfUserState,
+};
 pub use tml::{
     ISP1_PROTOCOL_ID, ISP1_VERSION, MAX_TML_PAYLOAD_LEN, TML_CONTEXT_PAYLOAD_LEN, TML_HEADER_LEN,
     TmlContext, TmlMessage, TmlMessageKind, decode_header, encode_header, read_message,
@@ -61,6 +68,6 @@ pub use tml::{
 };
 pub use transport::{
     AuthConfig, CltuProviderSession, CltuUserSession, RafProviderSession, RafUserSession,
-    RcfProviderSession, RcfUserSession, SessionConfig, SleTransport, TmlConfig,
-    default_session_config,
+    RcfProviderSession, RcfUserSession, RocfProviderSession, RocfUserSession, SessionConfig,
+    SleTransport, TmlConfig, default_session_config,
 };

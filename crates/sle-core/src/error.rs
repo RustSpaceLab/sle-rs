@@ -50,7 +50,7 @@ pub enum SleError {
     },
     /// Illegal SLE service state machine transition.
     InvalidStateTransition {
-        /// Service name (`RAF`, `RCF`, or `F-CLTU`).
+        /// Service name (`RAF`, `RCF`, `ROCF`, or `F-CLTU`).
         service: &'static str,
         /// Current state before the rejected event.
         current: &'static str,
