@@ -1,0 +1,20 @@
+[package]
+name = "sle-bridge"
+description = "CLI gateway bridging CCSDS Space Link Extension (SLE) TCP sessions and UDP ground station streams"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "sle-bridge"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+sle-core = { path = "../sle-core" }
