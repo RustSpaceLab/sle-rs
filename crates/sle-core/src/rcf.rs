@@ -117,7 +117,7 @@ impl GlobalVcId {
         }
     }
 
-    fn encode_into(self, enc: &mut BerEncoder) -> Result<(), SleError> {
+    pub(crate) fn encode_into(self, enc: &mut BerEncoder) -> Result<(), SleError> {
         enc.write_sequence(|s| {
             s.write_u64(u64::from(self.spacecraft_id));
             s.write_u64(u64::from(self.version_number));
@@ -129,7 +129,7 @@ impl GlobalVcId {
         })
     }
 
-    fn decode(dec: &mut BerDecoder<'_>) -> Result<Self, SleError> {
+    pub(crate) fn decode(dec: &mut BerDecoder<'_>) -> Result<Self, SleError> {
         let mut s = dec.enter_sequence()?;
         let scid = u16::try_from(s.read_u64()?)
             .map_err(|_| SleError::invalid_field("spacecraftId", "overflows u16"))?;

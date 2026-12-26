@@ -9,12 +9,14 @@ use clap::{Parser, Subcommand, ValueEnum};
 use sle_core::{
     AuthConfig, CLTU_TAIL_SEQUENCE, CltuPdu, CltuProviderSession, CltuUserSession, CommonPdu,
     FrameQuality, GlobalVcId, RafPdu, RafProviderSession, RafRequestedFrameQuality, RafUserSession,
-    RcfPdu, RcfProviderSession, RcfUserSession, ServiceInstanceId, SleError,
-    default_session_config, validate_cltu_framing,
+    RcfPdu, RcfProviderSession, RcfUserSession, RocfControlWordType, RocfPdu, RocfProviderSession,
+    RocfUpdateMode, RocfUserSession, ServiceInstanceId, SleError, default_session_config,
+    validate_cltu_framing,
 };
 
 const DEFAULT_SIID_RAF: &str = "sagr=L10.spack=SP1.raf=onlc1";
 const DEFAULT_SIID_RCF: &str = "sagr=L10.spack=SP1.rcf=onlc1";
+const DEFAULT_SIID_ROCF: &str = "sagr=L10.spack=SP1.rocf=onlc1";
 const DEFAULT_SIID_CLTU: &str = "sagr=L10.spack=SP1.cltu=cltu1";
 const MAX_UDP_FRAME_LEN: usize = 65_507;
 
@@ -106,7 +108,7 @@ enum Command {
         #[arg(long)]
         pass: Option<String>,
     },
-    /// Run an end-to-end loopback TCP demo (ISP-1 SHA-256, RAF, RCF, F-CLTU).
+    /// Run an end-to-end loopback TCP demo (ISP-1 SHA-256, RAF, RCF, ROCF, F-CLTU).
     Demo,
 }
 
@@ -393,6 +395,67 @@ fn demo_rcf(auth: &AuthConfig) -> Result<usize, SleError> {
     Ok(delivered)
 }
 
+fn demo_rocf(auth: &AuthConfig) -> Result<usize, SleError> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let siid = ServiceInstanceId::new(DEFAULT_SIID_ROCF)?;
+    let gvcid = GlobalVcId::new(42, 0, Some(3))?;
+    let clcw_1 = [0x00, 0x04, 0x00, 0x10]; // CLCW, TC VCID=1, N(R)=0x10
+    let clcw_2 = [0x00, 0x04, 0x00, 0x11]; // CLCW, TC VCID=1, N(R)=0x11
+    let type_2 = [0x80, 0x00, 0x00, 0x01]; // Non-CLCW (MSB=1)
+    let samples = vec![
+        (make_tm_frame(42, 1, 20), clcw_1), // wrong TM VCID
+        (make_tm_frame(42, 3, 21), type_2), // non-CLCW
+        (make_tm_frame(42, 3, 22), clcw_1), // delivered (#1)
+        (make_tm_frame(42, 3, 23), clcw_1), // deduped (ChangeBased)
+        (make_tm_frame(42, 3, 24), clcw_2), // delivered (#2)
+    ];
+
+    let p_siid = siid.clone();
+    let p_auth = auth.clone();
+    let server = thread::spawn(move || -> Result<(), SleError> {
+        let (stream, _) = listener.accept()?;
+        let cfg = default_session_config("DEMO-ROCF-PROVIDER", p_siid, Some(p_auth));
+        let mut s = RocfProviderSession::accept(stream, cfg, "MAL-01")?;
+        let _ = s.accept_bind()?;
+        let RocfPdu::StartInvocation(start) = s.recv_pdu()? else {
+            return Err(SleError::invalid_ber("expected ROCF-START"));
+        };
+        s.accept_start(&start)?;
+        for (frame, ocf) in &samples {
+            let _ = s.send_ocf(frame, *ocf)?;
+        }
+        let RocfPdu::StopInvocation(stop) = s.recv_pdu()? else {
+            return Err(SleError::invalid_ber("expected ROCF-STOP"));
+        };
+        s.accept_stop(&stop)?;
+        let _ = s.recv_pdu()?;
+        s.accept_unbind()
+    });
+
+    let cfg = default_session_config("DEMO-ROCF-USER", siid, Some(auth.clone()));
+    let mut u = RocfUserSession::connect(addr, cfg)?;
+    let _ = u.bind()?;
+    u.start(
+        gvcid,
+        RocfControlWordType::Clcw,
+        Some(1),
+        RocfUpdateMode::ChangeBased,
+    )?;
+    let mut delivered = 0_usize;
+    for _ in 0..2 {
+        if matches!(u.recv_pdu()?, RocfPdu::TransferData(_)) {
+            delivered += 1;
+        }
+    }
+    u.stop()?;
+    u.unbind()?;
+    server
+        .join()
+        .map_err(|_| SleError::invalid_tml("ROCF demo thread panicked"))??;
+    Ok(delivered)
+}
+
 fn demo_cltu(auth: &AuthConfig) -> Result<usize, SleError> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
@@ -442,14 +505,18 @@ fn run_demo() -> Result<(), SleError> {
     let auth = AuthConfig::sha256("rustspacelab", "sle-demo-secret");
     let raf_count = demo_raf(&auth)?;
     let rcf_count = demo_rcf(&auth)?;
+    let rocf_count = demo_rocf(&auth)?;
     let cltu_bytes = demo_cltu(&auth)?;
     println!("sle-rs loopback demo (TML 913.1-B-2 + ASN.1 BER + ISP-1 SHA-256):");
-    println!("  [PASS] RAF 911.1-B-4  : streamed {raf_count}/2 good TM frames (1 erred filtered)");
+    println!("  [PASS] RAF 911.1-B-4   : streamed {raf_count}/2 good TM frames (1 erred filtered)");
     println!(
-        "  [PASS] RCF 911.2-B-3  : delivered {rcf_count}/2 matching GVCID(SCID=42, VCID=3) frames (2 filtered)"
+        "  [PASS] RCF 911.2-B-3   : delivered {rcf_count}/2 matching GVCID(SCID=42, VCID=3) frames (2 filtered)"
+    );
+    println!(
+        "  [PASS] ROCF 911.5-B-3  : delivered {rocf_count}/2 CLCW OCFs (GVCID + ChangeBased, 3 filtered/deduped)"
     );
     println!("  [PASS] F-CLTU 912.1-B-4: radiated {cltu_bytes}-byte CCSDS CLTU (EB90..C5x7 79)");
-    println!("All SLE services passed end-to-end loopback verification.");
+    println!("All 4 SLE services passed end-to-end loopback verification.");
     Ok(())
 }
 

@@ -1,13 +1,19 @@
-//! Real loopback TCP integration tests for RAF, RCF, F-CLTU, and ISP-1 auth.
+//! Real loopback TCP integration tests for RAF, RCF, ROCF, F-CLTU, ISP-1 auth,
+//! and malformed BER/TML hardening.
 
-use std::net::TcpListener;
+use std::io::{Cursor, Write};
+use std::net::{TcpListener, TcpStream};
 use std::thread;
 
+use sle_core::ber::{decode_i64_bytes, decode_u64_bytes};
 use sle_core::{
-    AuthConfig, CLTU_TAIL_SEQUENCE, CltuPdu, CltuProviderSession, CltuUserSession, CommonPdu,
-    FrameQuality, GlobalVcId, RafPdu, RafProviderSession, RafRequestedFrameQuality, RafUserSession,
-    RcfPdu, RcfProviderSession, RcfUserSession, ServiceInstanceId, SleError,
-    default_session_config, validate_cltu_framing,
+    AuthConfig, BerDecoder, CLTU_TAIL_SEQUENCE, CltuPdu, CltuProviderSession, CltuUserSession,
+    CommonPdu, FrameQuality, GlobalVcId, MAX_BER_DEPTH, MAX_TML_PAYLOAD_LEN, RafPdu,
+    RafProviderSession, RafRequestedFrameQuality, RafUserSession, RcfPdu, RcfProviderSession,
+    RcfUserSession, RocfControlWordType, RocfPdu, RocfProviderSession, RocfUpdateMode,
+    RocfUserSession, ServiceInstanceId, ServiceType, SleError, TML_CONTEXT_PAYLOAD_LEN,
+    TML_HEADER_LEN, TmlContext, TmlMessageKind, decode_header, default_session_config,
+    read_message, validate_cltu_framing,
 };
 
 fn tm_frame(scid: u16, vcid: u8, seq: u8) -> Vec<u8> {
@@ -243,5 +249,306 @@ fn isp1_auth_rejects_wrong_password_on_bind() -> Result<(), SleError> {
     server
         .join()
         .map_err(|_| SleError::invalid_tml("provider thread panicked"))??;
+    Ok(())
+}
+
+#[test]
+fn rocf_loopback_filters_gvcid_clcw_and_dedups_change_based() -> Result<(), SleError> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let siid = ServiceInstanceId::new("sagr=L10.spack=SP1.rocf=onlc1")?;
+    let auth = AuthConfig::sha256("rocf-user", "rocf-secret");
+    let target_gvcid = GlobalVcId::new(42, 0, Some(3))?;
+
+    let clcw_tc2_a = [0x00, 0x08, 0x00, 0x10]; // CLCW, TC VCID=2, N(R)=0x10
+    let clcw_tc2_b = [0x00, 0x08, 0x00, 0x11]; // CLCW, TC VCID=2, N(R)=0x11
+    let clcw_tc5 = [0x00, 0x14, 0x00, 0x10]; // CLCW, TC VCID=5
+    let type_2 = [0x80, 0x01, 0x02, 0x03]; // Not-CLCW
+
+    let samples = vec![
+        (tm_frame(42, 1, 1), clcw_tc2_a), // wrong TM VCID
+        (tm_frame(99, 3, 2), clcw_tc2_a), // wrong SCID
+        (tm_frame(42, 3, 3), type_2),     // Not-CLCW filtered out
+        (tm_frame(42, 3, 4), clcw_tc5),   // wrong TC VCID
+        (tm_frame(42, 3, 5), clcw_tc2_a), // delivered (#1)
+        (tm_frame(42, 3, 6), clcw_tc2_a), // duplicate deduped
+        (tm_frame(42, 3, 7), clcw_tc2_b), // delivered (#2)
+        (tm_frame(42, 3, 8), clcw_tc2_b), // duplicate deduped
+        (tm_frame(42, 3, 9), clcw_tc2_a), // changed back -> delivered (#3)
+    ];
+    let provider_samples = samples.clone();
+    let provider_siid = siid.clone();
+    let provider_auth = auth.clone();
+
+    let server = thread::spawn(move || -> Result<usize, SleError> {
+        let (stream, _) = listener.accept()?;
+        let cfg = default_session_config("ROCF-PROVIDER", provider_siid, Some(provider_auth));
+        let mut session = RocfProviderSession::accept(stream, cfg, "MAL-01")?;
+        let _bind = session.accept_bind()?;
+        let RocfPdu::StartInvocation(start) = session.recv_pdu()? else {
+            return Err(SleError::invalid_ber("expected ROCF-START"));
+        };
+        session.accept_start(&start)?;
+        let mut sent = 0_usize;
+        for (frame, ocf) in &provider_samples {
+            if session.send_ocf(frame, *ocf)? {
+                sent += 1;
+            }
+        }
+        let RocfPdu::StopInvocation(stop) = session.recv_pdu()? else {
+            return Err(SleError::invalid_ber("expected ROCF-STOP"));
+        };
+        session.accept_stop(&stop)?;
+        let RocfPdu::Common(CommonPdu::UnbindInvocation(_)) = session.recv_pdu()? else {
+            return Err(SleError::invalid_ber("expected UNBIND"));
+        };
+        session.accept_unbind()?;
+        Ok(sent)
+    });
+
+    let cfg = default_session_config("ROCF-USER", siid, Some(auth));
+    let mut user = RocfUserSession::connect(addr, cfg)?;
+    let version = user.bind()?;
+    assert_eq!(version, 5);
+    user.start(
+        target_gvcid,
+        RocfControlWordType::Clcw,
+        Some(2),
+        RocfUpdateMode::ChangeBased,
+    )?;
+
+    let mut received = Vec::new();
+    for _ in 0..3 {
+        let RocfPdu::TransferData(td) = user.recv_pdu()? else {
+            return Err(SleError::invalid_ber("expected ROCF-TRANSFER-DATA"));
+        };
+        received.push(td.ocf);
+    }
+
+    user.stop()?;
+    user.unbind()?;
+
+    let sent = server
+        .join()
+        .map_err(|_| SleError::invalid_tml("ROCF provider thread panicked"))??;
+    assert_eq!(sent, 3);
+    assert_eq!(received, vec![clcw_tc2_a, clcw_tc2_b, clcw_tc2_a]);
+    Ok(())
+}
+
+#[test]
+fn rocf_loopback_continuous_mode_keeps_duplicates() -> Result<(), SleError> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let siid = ServiceInstanceId::new("sagr=L10.spack=SP1.rocf=onlc2")?;
+    let gvcid = GlobalVcId::new(42, 0, None)?;
+    let ocf = [0x00, 0x00, 0x00, 0x42];
+
+    let provider_siid = siid.clone();
+    let server = thread::spawn(move || -> Result<usize, SleError> {
+        let (stream, _) = listener.accept()?;
+        let cfg = default_session_config("ROCF-PROVIDER", provider_siid, None);
+        let mut session = RocfProviderSession::accept(stream, cfg, "DSS-24")?;
+        let _bind = session.accept_bind()?;
+        let RocfPdu::StartInvocation(start) = session.recv_pdu()? else {
+            return Err(SleError::invalid_ber("expected ROCF-START"));
+        };
+        session.accept_start(&start)?;
+        let frame = tm_frame(42, 0, 1);
+        let mut sent = 0_usize;
+        for _ in 0..3 {
+            if session.send_ocf(&frame, ocf)? {
+                sent += 1;
+            }
+        }
+        let RocfPdu::StopInvocation(stop) = session.recv_pdu()? else {
+            return Err(SleError::invalid_ber("expected ROCF-STOP"));
+        };
+        session.accept_stop(&stop)?;
+        let _ = session.recv_pdu()?;
+        session.accept_unbind()?;
+        Ok(sent)
+    });
+
+    let cfg = default_session_config("ROCF-USER", siid, None);
+    let mut user = RocfUserSession::connect(addr, cfg)?;
+    let _ = user.bind()?;
+    user.start(
+        gvcid,
+        RocfControlWordType::AllControlWords,
+        None,
+        RocfUpdateMode::Continuous,
+    )?;
+
+    for _ in 0..3 {
+        let RocfPdu::TransferData(td) = user.recv_pdu()? else {
+            return Err(SleError::invalid_ber("expected ROCF-TRANSFER-DATA"));
+        };
+        assert_eq!(td.ocf, ocf);
+    }
+
+    user.stop()?;
+    user.unbind()?;
+
+    let sent = server
+        .join()
+        .map_err(|_| SleError::invalid_tml("ROCF provider thread panicked"))??;
+    assert_eq!(sent, 3);
+    Ok(())
+}
+
+#[test]
+fn malformed_ber_hardening_rejects_hostile_inputs() {
+    let cases: &[&[u8]] = &[
+        &[],
+        &[0x1F],                               // truncated high tag
+        &[0x1F, 0x81, 0x81, 0x81, 0x81, 0x81], // >32-bit high tag
+        &[0x30, 0x80, 0x00, 0x00],             // indefinite length
+        &[0x30, 0xFF, 0x00, 0x00],             // reserved length octet 0xFF
+        &[0x30, 0x89, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        &[0x04, 0x05, 0x01, 0x02],       // truncated OCTET STRING
+        &[0x04, 0x82, 0xFF, 0xFF, 0x00], // huge declared length
+        &[0xA0, 0x00],                   // empty constructed PDU
+        &[0xA0, 0x03, 0x02, 0x01, 0x00], // malformed START invocation
+        &[0xA8, 0x02, 0x80, 0x00],       // truncated TRANSFER-DATA
+        &[0xBF, 0x64, 0x01, 0x00],       // malformed BIND invocation
+        &[0xBF, 0x68, 0x01, 0x7F],       // malformed PEER-ABORT tag/len
+        &[0x1A, 0x02, 0x00, 0x7F],       // non-printable VisibleString
+        &[0x05, 0x01, 0x00],             // non-empty NULL
+    ];
+
+    for raw in cases {
+        let mut dec = BerDecoder::new(raw);
+        let _ = dec.read_tlv();
+        assert!(CommonPdu::decode(raw).is_err());
+        assert!(RafPdu::decode(raw).is_err());
+        assert!(RcfPdu::decode(raw).is_err());
+        assert!(RocfPdu::decode(raw).is_err());
+        assert!(CltuPdu::decode(raw).is_err());
+    }
+
+    // Integer boundary / sign / empty hardening
+    assert!(decode_u64_bytes(&[]).is_err());
+    assert!(decode_u64_bytes(&[0x80]).is_err());
+    assert!(decode_u64_bytes(&[0x01; 9]).is_err());
+    assert!(decode_i64_bytes(&[]).is_err());
+    assert!(decode_i64_bytes(&[0x01; 9]).is_err());
+
+    // ServiceType wire decoding hardening
+    assert_eq!(ServiceType::from_wire(7).ok(), Some(ServiceType::Rocf));
+    assert!(ServiceType::from_wire(2).is_err());
+    assert!(ServiceType::from_wire(99).is_err());
+
+    // Trailing bytes after valid PDU must be rejected
+    let valid = CommonPdu::PeerAbort(sle_core::PeerAbort {
+        diagnostic: sle_core::PeerAbortDiagnostic::OtherReason,
+    });
+    if let Ok(mut with_trailing) = valid.encode() {
+        with_trailing.push(0x00);
+        assert!(CommonPdu::decode(&with_trailing).is_err());
+        assert!(RocfPdu::decode(&with_trailing).is_err());
+    }
+
+    // Excessive BER nesting depth must return BerDepthExceeded
+    let mut nested = vec![0x05_u8, 0x00];
+    for _ in 0..=(MAX_BER_DEPTH + 4) {
+        let mut outer = Vec::with_capacity(nested.len() + 2);
+        outer.push(0x30);
+        #[expect(clippy::cast_possible_truncation, reason = "small test payload")]
+        outer.push(nested.len() as u8);
+        outer.extend_from_slice(&nested);
+        nested = outer;
+    }
+    let mut dec = BerDecoder::new(&nested);
+    let mut saw_depth_error = false;
+    for _ in 0..=(MAX_BER_DEPTH + 4) {
+        match dec.enter_sequence() {
+            Ok(inner) => dec = inner,
+            Err(SleError::BerDepthExceeded { .. }) => {
+                saw_depth_error = true;
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    assert!(saw_depth_error);
+}
+
+#[test]
+fn malformed_tml_hardening_rejects_hostile_headers_and_streams() -> Result<(), SleError> {
+    // Unknown message type
+    let mut hdr = [0_u8; TML_HEADER_LEN];
+    hdr[0] = 0x7F;
+    assert!(decode_header(hdr).is_err());
+
+    // Non-zero reserved bytes
+    for idx in 1..4 {
+        let mut h = [0_u8; TML_HEADER_LEN];
+        h[0] = 0x01;
+        h[idx] = 0x01;
+        assert!(decode_header(h).is_err());
+    }
+
+    // Oversized payload (> MAX_TML_PAYLOAD_LEN)
+    let mut oversize_hdr = [0_u8; TML_HEADER_LEN];
+    oversize_hdr[0] = 0x01;
+    let over = u32::try_from(MAX_TML_PAYLOAD_LEN + 1).unwrap_or(u32::MAX);
+    oversize_hdr[4..8].copy_from_slice(&over.to_be_bytes());
+    assert!(matches!(
+        decode_header(oversize_hdr),
+        Err(SleError::TmlPayloadTooLarge { .. })
+    ));
+
+    // Heartbeat with non-zero length
+    let mut bad_hb = [0_u8; TML_HEADER_LEN];
+    bad_hb[0] = 0x03;
+    bad_hb[7] = 0x01;
+    assert!(decode_header(bad_hb).is_err());
+
+    // Context message with wrong payload length
+    let mut bad_ctx_len = [0_u8; TML_HEADER_LEN];
+    bad_ctx_len[0] = 0x02;
+    bad_ctx_len[7] = 0x08;
+    assert!(decode_header(bad_ctx_len).is_err());
+
+    // Truncated stream (header claims 12 bytes, only 4 arrive)
+    let mut truncated = vec![0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C];
+    truncated.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    assert!(read_message(&mut Cursor::new(truncated)).is_err());
+
+    // Context message with wrong protocol ID over real stream
+    let mut bad_proto = vec![0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C];
+    bad_proto.extend_from_slice(b"NOPE\x00\x00\x00\x01\x00\x1E\x00\x05");
+    assert_eq!(bad_proto.len(), TML_HEADER_LEN + TML_CONTEXT_PAYLOAD_LEN);
+    assert!(read_message(&mut Cursor::new(bad_proto)).is_err());
+
+    // Live loopback TCP hardening: oversized TML header rejected cleanly
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let siid = ServiceInstanceId::new("sagr=L10.spack=SP1.rocf=onlc1")?;
+    let server = thread::spawn(move || -> Result<(), SleError> {
+        let (stream, _) = listener.accept()?;
+        let cfg = default_session_config("ROCF-PROVIDER", siid, None);
+        let mut session = RocfProviderSession::accept(stream, cfg, "DSS-14")?;
+        let res = session.accept_bind();
+        assert!(matches!(res, Err(SleError::TmlPayloadTooLarge { .. })));
+        Ok(())
+    });
+
+    let mut client = TcpStream::connect(addr)?;
+    let ctx = TmlContext::isp1(30, 5).to_bytes();
+    let mut ctx_pkt = Vec::with_capacity(TML_HEADER_LEN + TML_CONTEXT_PAYLOAD_LEN);
+    ctx_pkt.extend_from_slice(&sle_core::encode_header(
+        TmlMessageKind::ContextMessage,
+        ctx.len(),
+    )?);
+    ctx_pkt.extend_from_slice(&ctx);
+    client.write_all(&ctx_pkt)?;
+    client.write_all(&oversize_hdr)?;
+    client.flush()?;
+
+    server
+        .join()
+        .map_err(|_| SleError::invalid_tml("hardening server thread panicked"))??;
     Ok(())
 }

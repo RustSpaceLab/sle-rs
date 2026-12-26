@@ -1,5 +1,5 @@
 //! Synchronous standard-library TCP transport and SLE session engines for
-//! RAF, RCF, and F-CLTU providers and users.
+//! RAF, RCF, ROCF, and F-CLTU providers and users.
 //!
 //! Buffers for BER encoding and TML reading are hoisted inside [`SleTransport`]
 //! so streaming loops reuse allocations instead of reallocating per frame.
@@ -26,6 +26,10 @@ use crate::raf::{
 use crate::rcf::{
     GlobalVcId, RcfPdu, RcfProviderState, RcfStartInvocation, RcfStartReturn, RcfStopInvocation,
     RcfStopReturn, RcfTransferDataInvocation, RcfUserState,
+};
+use crate::rocf::{
+    OCF_LEN, RocfControlWordType, RocfPdu, RocfProviderState, RocfStartInvocation, RocfStartReturn,
+    RocfStopInvocation, RocfStopReturn, RocfUpdateMode, RocfUserState, encode_transfer_data_parts,
 };
 use crate::tml::{TmlContext, TmlMessageKind, read_message_into, write_message_raw};
 
@@ -943,6 +947,323 @@ impl RcfProviderSession {
             result: Ok(()),
         }));
         self.transport.send_pdu_with(|enc| ret.encode_into(enc))
+    }
+}
+
+/// Synchronous ROCF service-user session (`CCSDS 911.5-B-3`).
+#[derive(Debug)]
+pub struct RocfUserSession {
+    transport: SleTransport,
+    cfg: SessionConfig,
+    state: RocfUserState,
+    next_invoke_id: u16,
+}
+
+impl RocfUserSession {
+    /// Connects to an ROCF provider and sends the TML Context Message.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if TCP connection or TML handshake fails.
+    pub fn connect<A: ToSocketAddrs>(addr: A, cfg: SessionConfig) -> Result<Self, SleError> {
+        let mut transport = SleTransport::connect(addr, &cfg.tml)?;
+        transport.send_context(&cfg.tml)?;
+        Ok(Self {
+            transport,
+            cfg,
+            state: RocfUserState::new(),
+            next_invoke_id: 1,
+        })
+    }
+
+    fn alloc_invoke_id(&mut self) -> u16 {
+        let id = self.next_invoke_id;
+        self.next_invoke_id = self.next_invoke_id.wrapping_add(1).max(1);
+        id
+    }
+
+    /// Performs the `BIND` handshake.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if bind is rejected or aborted.
+    pub fn bind(&mut self) -> Result<u16, SleError> {
+        let pdu = RocfPdu::Common(CommonPdu::BindInvocation(BindInvocation {
+            invoker_credentials: make_creds(self.cfg.auth.as_ref()),
+            initiator_identifier: self.cfg.local_id.clone(),
+            responder_port_identifier: self.cfg.responder_port_id.clone(),
+            service_type: ServiceType::Rocf,
+            version_number: self.cfg.version,
+            service_instance_identifier: self.cfg.service_instance_id.clone(),
+        }));
+        self.transport.send_pdu_with(|enc| pdu.encode_into(enc))?;
+        match RocfPdu::decode(self.transport.recv_pdu_bytes()?)? {
+            RocfPdu::Common(CommonPdu::BindReturn(ret)) => match ret.result {
+                Ok(ver) => {
+                    self.state.on_bind_return(true)?;
+                    Ok(ver)
+                }
+                Err(diag) => {
+                    let _ = self.state.on_bind_return(false);
+                    Err(rejected_err("ROCF BIND", diag))
+                }
+            },
+            RocfPdu::Common(CommonPdu::PeerAbort(a)) => {
+                self.state.on_peer_abort();
+                Err(peer_abort_err(a))
+            }
+            other => Err(unexpected_pdu_err("BIND-RETURN", &other)),
+        }
+    }
+
+    /// Sends `ROCF-START` with the requested channel, control word, TC VCID, and update filters.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if start is rejected or state transition is invalid.
+    pub fn start(
+        &mut self,
+        gvcid: GlobalVcId,
+        control_word_type: RocfControlWordType,
+        tc_vcid: Option<u8>,
+        update_mode: RocfUpdateMode,
+    ) -> Result<(), SleError> {
+        let invoke_id = self.alloc_invoke_id();
+        let pdu = RocfPdu::StartInvocation(RocfStartInvocation {
+            invoker_credentials: make_creds(self.cfg.auth.as_ref()),
+            invoke_id,
+            start_time: None,
+            stop_time: None,
+            requested_gvcid: gvcid,
+            control_word_type,
+            tc_vcid,
+            update_mode,
+        });
+        self.transport.send_pdu_with(|enc| pdu.encode_into(enc))?;
+        match RocfPdu::decode(self.transport.recv_pdu_bytes()?)? {
+            RocfPdu::StartReturn(ret) => match ret.result {
+                Ok(()) => self.state.on_start_return(true),
+                Err(diag) => {
+                    let _ = self.state.on_start_return(false);
+                    Err(rejected_err("ROCF START", diag))
+                }
+            },
+            RocfPdu::Common(CommonPdu::PeerAbort(a)) => {
+                self.state.on_peer_abort();
+                Err(peer_abort_err(a))
+            }
+            other => Err(unexpected_pdu_err("ROCF-START-RETURN", &other)),
+        }
+    }
+
+    /// Receives the next ROCF PDU and validates state transitions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on EOF, decode failure, abort, or illegal state transition.
+    pub fn recv_pdu(&mut self) -> Result<RocfPdu, SleError> {
+        let pdu = RocfPdu::decode(self.transport.recv_pdu_bytes()?)?;
+        match &pdu {
+            RocfPdu::TransferData(_) => self.state.on_transfer_data()?,
+            RocfPdu::Common(CommonPdu::PeerAbort(_)) => self.state.on_peer_abort(),
+            _ => {}
+        }
+        Ok(pdu)
+    }
+
+    /// Sends `ROCF-STOP` and drains in-flight `TransferData` PDUs until `STOP-RETURN`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if stop fails or is rejected.
+    pub fn stop(&mut self) -> Result<(), SleError> {
+        let invoke_id = self.alloc_invoke_id();
+        let pdu = RocfPdu::StopInvocation(RocfStopInvocation {
+            invoker_credentials: make_creds(self.cfg.auth.as_ref()),
+            invoke_id,
+        });
+        self.transport.send_pdu_with(|enc| pdu.encode_into(enc))?;
+        loop {
+            match self.recv_pdu()? {
+                RocfPdu::StopReturn(ret) => {
+                    return match ret.result {
+                        Ok(()) => self.state.on_stop_return(true),
+                        Err(diag) => Err(rejected_err("ROCF STOP", diag)),
+                    };
+                }
+                RocfPdu::TransferData(_) | RocfPdu::StatusReport(_) => {}
+                RocfPdu::Common(CommonPdu::PeerAbort(a)) => return Err(peer_abort_err(a)),
+                other => return Err(unexpected_pdu_err("ROCF-STOP-RETURN", &other)),
+            }
+        }
+    }
+
+    /// Sends `UNBIND` and waits for `UNBIND-RETURN`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if unbind fails.
+    pub fn unbind(&mut self) -> Result<(), SleError> {
+        let pdu = RocfPdu::Common(CommonPdu::UnbindInvocation(UnbindInvocation {
+            invoker_credentials: make_creds(self.cfg.auth.as_ref()),
+            unbind_reason: UnbindReason::End,
+        }));
+        self.transport.send_pdu_with(|enc| pdu.encode_into(enc))?;
+        match RocfPdu::decode(self.transport.recv_pdu_bytes()?)? {
+            RocfPdu::Common(CommonPdu::UnbindReturn(ret)) => {
+                self.state.on_unbind_return()?;
+                ret.result.map_err(|diag| rejected_err("ROCF UNBIND", diag))
+            }
+            RocfPdu::Common(CommonPdu::PeerAbort(a)) => {
+                self.state.on_peer_abort();
+                Err(peer_abort_err(a))
+            }
+            other => Err(unexpected_pdu_err("UNBIND-RETURN", &other)),
+        }
+    }
+}
+
+/// Synchronous ROCF service-provider session with `GlobalVcId`,
+/// [`RocfControlWordType`], `tc_vcid`, and [`RocfUpdateMode::ChangeBased`] filtering.
+#[derive(Debug)]
+pub struct RocfProviderSession {
+    transport: SleTransport,
+    cfg: SessionConfig,
+    state: RocfProviderState,
+    antenna_id: String,
+}
+
+impl RocfProviderSession {
+    /// Accepts a TCP stream and validates the TML Context Message.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if socket setup or TML validation fails.
+    pub fn accept(
+        stream: TcpStream,
+        cfg: SessionConfig,
+        antenna_id: impl Into<String>,
+    ) -> Result<Self, SleError> {
+        let mut transport = SleTransport::new(stream, &cfg.tml)?;
+        let _ctx = transport.recv_context()?;
+        Ok(Self {
+            transport,
+            cfg,
+            state: RocfProviderState::new(),
+            antenna_id: antenna_id.into(),
+        })
+    }
+
+    /// Receives and answers a `BIND` invocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if bind or authentication fails.
+    pub fn accept_bind(&mut self) -> Result<BindInvocation, SleError> {
+        let pdu = RocfPdu::decode(self.transport.recv_pdu_bytes()?)?;
+        let RocfPdu::Common(CommonPdu::BindInvocation(inv)) = pdu else {
+            return Err(unexpected_pdu_err("BIND-INVOCATION", &pdu));
+        };
+        let result = check_bind_invocation(ServiceType::Rocf, &self.cfg, &inv);
+        self.state.on_bind_invocation(result.is_ok())?;
+        let ret = RocfPdu::Common(CommonPdu::BindReturn(BindReturn {
+            performer_credentials: make_creds(self.cfg.auth.as_ref()),
+            responder_identifier: self.cfg.local_id.clone(),
+            result,
+        }));
+        self.transport.send_pdu_with(|enc| ret.encode_into(enc))?;
+        match result {
+            Ok(_) => Ok(inv),
+            Err(Diagnostic::AccessDenied) => {
+                Err(SleError::auth_failed("BIND credentials rejected"))
+            }
+            Err(diag) => Err(rejected_err("ROCF BIND", diag)),
+        }
+    }
+
+    /// Receives the next ROCF PDU from the user.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on EOF, decode failure, or I/O error.
+    pub fn recv_pdu(&mut self) -> Result<RocfPdu, SleError> {
+        RocfPdu::decode(self.transport.recv_pdu_bytes()?)
+    }
+
+    /// Accepts an `ROCF-START` invocation and activates its filtering parameters.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if not `Ready`, `tc_vcid` is invalid, or sending fails.
+    pub fn accept_start(&mut self, inv: &RocfStartInvocation) -> Result<(), SleError> {
+        self.state.start_with_filter(inv)?;
+        let ret = RocfPdu::StartReturn(RocfStartReturn {
+            performer_credentials: make_creds(self.cfg.auth.as_ref()),
+            invoke_id: inv.invoke_id,
+            result: Ok(()),
+        });
+        self.transport.send_pdu_with(|enc| ret.encode_into(enc))
+    }
+
+    /// Sends a 4-byte OCF extracted from `frame` if it passes the active ROCF filter.
+    ///
+    /// Returns `Ok(true)` if delivered or `Ok(false)` if filtered out or deduplicated
+    /// in [`RocfUpdateMode::ChangeBased`] mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if not `Active` or sending fails.
+    pub fn send_ocf(&mut self, frame: &[u8], ocf: [u8; OCF_LEN]) -> Result<bool, SleError> {
+        if !self.state.should_deliver(frame, ocf)? {
+            return Ok(false);
+        }
+        let creds = make_creds(self.cfg.auth.as_ref());
+        let antenna_id = &self.antenna_id;
+        let now = CdsTime::now();
+        self.transport.send_pdu_with(|enc| {
+            encode_transfer_data_parts(enc, &creds, now, antenna_id, -1, None, ocf)
+        })?;
+        Ok(true)
+    }
+
+    /// Accepts an `ROCF-STOP` invocation and sends a positive return.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if not `Active` or sending fails.
+    pub fn accept_stop(&mut self, inv: &RocfStopInvocation) -> Result<(), SleError> {
+        self.state.on_stop_invocation()?;
+        let ret = RocfPdu::StopReturn(RocfStopReturn {
+            performer_credentials: make_creds(self.cfg.auth.as_ref()),
+            invoke_id: inv.invoke_id,
+            result: Ok(()),
+        });
+        self.transport.send_pdu_with(|enc| ret.encode_into(enc))
+    }
+
+    /// Accepts an `UNBIND` invocation and sends a positive return.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if not `Ready` or sending fails.
+    pub fn accept_unbind(&mut self) -> Result<(), SleError> {
+        self.state.on_unbind_invocation()?;
+        let ret = RocfPdu::Common(CommonPdu::UnbindReturn(UnbindReturn {
+            performer_credentials: make_creds(self.cfg.auth.as_ref()),
+            result: Ok(()),
+        }));
+        self.transport.send_pdu_with(|enc| ret.encode_into(enc))
+    }
+
+    /// Sends a `PEER-ABORT` PDU and resets state to `Unbound`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if sending fails.
+    pub fn send_peer_abort(&mut self, diagnostic: PeerAbortDiagnostic) -> Result<(), SleError> {
+        self.state.on_peer_abort();
+        let pdu = RocfPdu::Common(CommonPdu::PeerAbort(PeerAbort { diagnostic }));
+        self.transport.send_pdu_with(|enc| pdu.encode_into(enc))
     }
 }
 

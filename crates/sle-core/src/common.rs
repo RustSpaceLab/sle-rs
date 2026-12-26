@@ -16,7 +16,7 @@ pub const TAG_UNBIND_RETURN: u32 = 103;
 /// Context-specific primitive tag for `SlePeerAbort` (`[104]`).
 pub const TAG_PEER_ABORT: u32 = 104;
 
-/// Default SLE service version number used for RAF, RCF, and F-CLTU.
+/// Default SLE service version number used for RAF, RCF, ROCF, and F-CLTU.
 pub const DEFAULT_SERVICE_VERSION: u16 = 5;
 
 /// CCSDS SLE application identifier (service type).
@@ -26,6 +26,8 @@ pub enum ServiceType {
     Raf,
     /// Return Channel Frames (CCSDS 911.2-B-3), application identifier `1`.
     Rcf,
+    /// Return Operational Control Fields (CCSDS 911.5-B-3), application identifier `7`.
+    Rocf,
     /// Forward CLTU (CCSDS 912.1-B-4), application identifier `16`.
     Fcltu,
 }
@@ -37,6 +39,7 @@ impl ServiceType {
         match self {
             Self::Raf => 0,
             Self::Rcf => 1,
+            Self::Rocf => 7,
             Self::Fcltu => 16,
         }
     }
@@ -45,11 +48,12 @@ impl ServiceType {
     ///
     /// # Errors
     ///
-    /// Returns [`SleError::InvalidField`] if the value is not RAF, RCF, or F-CLTU.
+    /// Returns [`SleError::InvalidField`] if the value is not RAF, RCF, ROCF, or F-CLTU.
     pub fn from_wire(value: u64) -> Result<Self, SleError> {
         match value {
             0 => Ok(Self::Raf),
             1 => Ok(Self::Rcf),
+            7 => Ok(Self::Rocf),
             16 => Ok(Self::Fcltu),
             other => Err(SleError::invalid_field(
                 "serviceType",
@@ -64,6 +68,7 @@ impl ServiceType {
         match self {
             Self::Raf => "RAF",
             Self::Rcf => "RCF",
+            Self::Rocf => "ROCF",
             Self::Fcltu => "F-CLTU",
         }
     }
@@ -538,7 +543,7 @@ pub struct PeerAbort {
     pub diagnostic: PeerAbortDiagnostic,
 }
 
-/// Association-management PDUs shared across RAF, RCF, and F-CLTU.
+/// Association-management PDUs shared across RAF, RCF, ROCF, and F-CLTU.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommonPdu {
     /// `BIND` invocation (`[100]`).

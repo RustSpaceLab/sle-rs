@@ -14,7 +14,7 @@ Pure-Rust, zero-JVM, zero-C++ **CCSDS Space Link Extension (SLE)** stack and SLE
 flowchart LR
     FLIGHT["xtce-flight<br/>(#![no_std] OBC)"] <-->|"TM / AOS / TC / CLTU"| ANT["Ground Station<br/>Antenna / Modem"]
     ANT <-->|"UDP Frames / CLTU"| BRIDGE["sle-bridge<br/>(Provider / User)"]
-    BRIDGE <-->|"TML 913.1-B-2 + ASN.1 BER + ISP-1<br/>(RAF / RCF / F-CLTU over TCP)"| SLE["sle-core<br/>(Session Engines)"]
+    BRIDGE <-->|"TML 913.1-B-2 + ASN.1 BER + ISP-1<br/>(RAF / RCF / ROCF / F-CLTU over TCP)"| SLE["sle-core<br/>(Session Engines)"]
     SLE <-->|"CCSDS Frames / CLTUs"| GS["xtce-gs / xtce-rs<br/>(Mission Control & Decode)"]
 ```
 
@@ -27,12 +27,13 @@ flowchart LR
 | **ISP-1 Auth** | CCSDS 913.1-B-2 | Pure-Rust FIPS 180-4 SHA-1 & SHA-256 (no external crypto crates), CDS 8-byte timestamps, constant-time digest verification |
 | **RAF** | CCSDS 911.1-B-4 | `BIND`/`UNBIND`/`PEER-ABORT`, `START`, `STOP`, `TRANSFER-DATA`, `SYNC-NOTIFY`, `STATUS-REPORT`, quality filtering, state machines |
 | **RCF** | CCSDS 911.2-B-3 | `GlobalVcId` (TM/AOS SCID + VCID / master channel) header filtering, PDUs, and user/provider state machines |
+| **ROCF** | CCSDS 911.5-B-3 | 4-byte OCF delivery, `GlobalVcId` + `RocfControlWordType` (`AllControlWords`/`Clcw`/`NotClcw`) + `tc_vcid` + `ChangeBased` dedup filtering, PDUs, and state machines |
 | **F-CLTU** | CCSDS 912.1-B-4 | `START`, `STOP`, `TRANSFER-DATA` + return, `ASYNC-NOTIFY`, `STATUS-REPORT`, `EB90..C5x7 79` framing check, state machines |
-| **TCP Sessions** | `std::net` | Synchronous `RafUserSession`/`RafProviderSession`, `RcfUserSession`/`RcfProviderSession`, `CltuUserSession`/`CltuProviderSession` |
+| **TCP Sessions** | `std::net` | Synchronous `RafUserSession`/`RafProviderSession`, `RcfUserSession`/`RcfProviderSession`, `RocfUserSession`/`RocfProviderSession`, `CltuUserSession`/`CltuProviderSession` |
 
 ## Quickstart
 
-Run the end-to-end loopback demo (TML + ASN.1 BER + ISP-1 SHA-256 + RAF + RCF + F-CLTU):
+Run the end-to-end loopback demo (TML + ASN.1 BER + ISP-1 SHA-256 + RAF + RCF + ROCF + F-CLTU):
 
 ```bash
 cargo run -p sle-bridge -- demo
