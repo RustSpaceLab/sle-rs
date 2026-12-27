@@ -8,16 +8,18 @@ use std::thread;
 use clap::{Parser, Subcommand, ValueEnum};
 use sle_core::{
     AuthConfig, CLTU_TAIL_SEQUENCE, CltuPdu, CltuProviderSession, CltuUserSession, CommonPdu,
-    FrameQuality, GlobalVcId, RafPdu, RafProviderSession, RafRequestedFrameQuality, RafUserSession,
-    RcfPdu, RcfProviderSession, RcfUserSession, RocfControlWordType, RocfPdu, RocfProviderSession,
+    FrameQuality, FspPdu, FspProviderSession, FspTransmissionMode, FspUserSession, GlobalVcId,
+    RafPdu, RafProviderSession, RafRequestedFrameQuality, RafUserSession, RcfPdu,
+    RcfProviderSession, RcfUserSession, RocfControlWordType, RocfPdu, RocfProviderSession,
     RocfUpdateMode, RocfUserSession, ServiceInstanceId, SleError, default_session_config,
-    validate_cltu_framing,
+    validate_cltu_framing, validate_space_packet_framing,
 };
 
 const DEFAULT_SIID_RAF: &str = "sagr=L10.spack=SP1.raf=onlc1";
 const DEFAULT_SIID_RCF: &str = "sagr=L10.spack=SP1.rcf=onlc1";
 const DEFAULT_SIID_ROCF: &str = "sagr=L10.spack=SP1.rocf=onlc1";
 const DEFAULT_SIID_CLTU: &str = "sagr=L10.spack=SP1.cltu=cltu1";
+const DEFAULT_SIID_FSP: &str = "sagr=L10.spack=SP1.fsp=fsp1";
 const MAX_UDP_FRAME_LEN: usize = 65_507;
 
 #[derive(Debug, Parser)]
@@ -108,7 +110,7 @@ enum Command {
         #[arg(long)]
         pass: Option<String>,
     },
-    /// Run an end-to-end loopback TCP demo (ISP-1 SHA-256, RAF, RCF, ROCF, F-CLTU).
+    /// Run an end-to-end loopback TCP demo (ISP-1 SHA-256, RAF, RCF, ROCF, F-CLTU, FSP).
     Demo,
 }
 
@@ -501,12 +503,63 @@ fn demo_cltu(auth: &AuthConfig) -> Result<usize, SleError> {
     Ok(bytes)
 }
 
+fn demo_fsp(auth: &AuthConfig) -> Result<usize, SleError> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let siid = ServiceInstanceId::new(DEFAULT_SIID_FSP)?;
+    // CCSDS 133.0-B-2 TC Space Packet: 6-byte header (data_len = 3) + 4-byte payload = 10 bytes
+    let packet = [0x18, 0x2A, 0xC0, 0x01, 0x00, 0x03, 0xDE, 0xAD, 0xBE, 0xEF];
+    validate_space_packet_framing(&packet)?;
+
+    let p_siid = siid.clone();
+    let p_auth = auth.clone();
+    let server = thread::spawn(move || -> Result<usize, SleError> {
+        let (stream, _) = listener.accept()?;
+        let cfg = default_session_config("DEMO-FSP-PROVIDER", p_siid, Some(p_auth));
+        let mut s = FspProviderSession::accept(stream, cfg)?;
+        let _ = s.accept_bind()?;
+        let FspPdu::StartInvocation(start) = s.recv_pdu()? else {
+            return Err(SleError::invalid_ber("expected FSP-START"));
+        };
+        s.accept_start(&start)?;
+        let FspPdu::TransferData(td) = s.recv_pdu()? else {
+            return Err(SleError::invalid_ber("expected FSP-TRANSFER-DATA"));
+        };
+        s.ack_transfer(&td)?;
+        let FspPdu::StopInvocation(stop) = s.recv_pdu()? else {
+            return Err(SleError::invalid_ber("expected FSP-STOP"));
+        };
+        s.accept_stop(&stop)?;
+        let _ = s.recv_pdu()?;
+        s.accept_unbind()?;
+        Ok(td.packet_data.len())
+    });
+
+    let cfg = default_session_config("DEMO-FSP-USER", siid, Some(auth.clone()));
+    let mut u = FspUserSession::connect(addr, cfg)?;
+    let _ = u.bind()?;
+    u.start(1)?;
+    let _ack = u.transfer_packet(
+        &packet,
+        FspTransmissionMode::SequenceControlled,
+        Some(1),
+        true,
+    )?;
+    u.stop()?;
+    u.unbind()?;
+    let bytes = server
+        .join()
+        .map_err(|_| SleError::invalid_tml("FSP demo thread panicked"))??;
+    Ok(bytes)
+}
+
 fn run_demo() -> Result<(), SleError> {
     let auth = AuthConfig::sha256("rustspacelab", "sle-demo-secret");
     let raf_count = demo_raf(&auth)?;
     let rcf_count = demo_rcf(&auth)?;
     let rocf_count = demo_rocf(&auth)?;
     let cltu_bytes = demo_cltu(&auth)?;
+    let fsp_bytes = demo_fsp(&auth)?;
     println!("sle-rs loopback demo (TML 913.1-B-2 + ASN.1 BER + ISP-1 SHA-256):");
     println!("  [PASS] RAF 911.1-B-4   : streamed {raf_count}/2 good TM frames (1 erred filtered)");
     println!(
@@ -516,7 +569,10 @@ fn run_demo() -> Result<(), SleError> {
         "  [PASS] ROCF 911.5-B-3  : delivered {rocf_count}/2 CLCW OCFs (GVCID + ChangeBased, 3 filtered/deduped)"
     );
     println!("  [PASS] F-CLTU 912.1-B-4: radiated {cltu_bytes}-byte CCSDS CLTU (EB90..C5x7 79)");
-    println!("All 4 SLE services passed end-to-end loopback verification.");
+    println!(
+        "  [PASS] FSP 912.3-B-3   : forwarded {fsp_bytes}-byte CCSDS Space Packet (AD mode, MAP=1)"
+    );
+    println!("All 5 SLE services passed end-to-end loopback verification.");
     Ok(())
 }
 

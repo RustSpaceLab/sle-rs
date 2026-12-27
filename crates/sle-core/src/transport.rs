@@ -1,5 +1,5 @@
 //! Synchronous standard-library TCP transport and SLE session engines for
-//! RAF, RCF, ROCF, and F-CLTU providers and users.
+//! RAF, RCF, ROCF, F-CLTU, and FSP providers and users.
 //!
 //! Buffers for BER encoding and TML reading are hoisted inside [`SleTransport`]
 //! so streaming loops reuse allocations instead of reallocating per frame.
@@ -19,6 +19,13 @@ use crate::common::{
     UnbindReason, UnbindReturn,
 };
 use crate::error::SleError;
+use crate::fsp::{
+    FspAsyncNotifyInvocation, FspNotification, FspPdu, FspProductionStatus, FspProviderState,
+    FspStartInvocation, FspStartReturn, FspStopInvocation, FspStopReturn,
+    FspTransferDataInvocation, FspTransferDataReturn, FspTransmissionMode, FspUserState,
+    TransferDataParts, encode_transfer_data_parts as encode_fsp_transfer_data_parts,
+    validate_map_id,
+};
 use crate::raf::{
     RafPdu, RafProviderState, RafRequestedFrameQuality, RafStartInvocation, RafStartReturn,
     RafStopInvocation, RafStopReturn, RafTransferDataInvocation, RafUserState,
@@ -1580,6 +1587,405 @@ impl CltuProviderSession {
             result: Ok(()),
         }));
         self.transport.send_pdu_with(|enc| ret.encode_into(enc))
+    }
+}
+
+/// Synchronous FSP service-user session (`CCSDS 912.3-B-3`).
+#[derive(Debug)]
+pub struct FspUserSession {
+    transport: SleTransport,
+    cfg: SessionConfig,
+    state: FspUserState,
+    next_invoke_id: u16,
+    next_packet_id: u32,
+}
+
+impl FspUserSession {
+    /// Connects to an FSP provider and sends the TML Context Message.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if TCP connection or TML handshake fails.
+    pub fn connect<A: ToSocketAddrs>(addr: A, cfg: SessionConfig) -> Result<Self, SleError> {
+        let mut transport = SleTransport::connect(addr, &cfg.tml)?;
+        transport.send_context(&cfg.tml)?;
+        Ok(Self {
+            transport,
+            cfg,
+            state: FspUserState::new(),
+            next_invoke_id: 1,
+            next_packet_id: 1,
+        })
+    }
+
+    fn alloc_invoke_id(&mut self) -> u16 {
+        let id = self.next_invoke_id;
+        self.next_invoke_id = self.next_invoke_id.wrapping_add(1).max(1);
+        id
+    }
+
+    /// Performs the `BIND` handshake.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if bind is rejected or aborted.
+    pub fn bind(&mut self) -> Result<u16, SleError> {
+        let pdu = FspPdu::Common(CommonPdu::BindInvocation(BindInvocation {
+            invoker_credentials: make_creds(self.cfg.auth.as_ref()),
+            initiator_identifier: self.cfg.local_id.clone(),
+            responder_port_identifier: self.cfg.responder_port_id.clone(),
+            service_type: ServiceType::Fsp,
+            version_number: self.cfg.version,
+            service_instance_identifier: self.cfg.service_instance_id.clone(),
+        }));
+        self.transport.send_pdu_with(|enc| pdu.encode_into(enc))?;
+        match FspPdu::decode(self.transport.recv_pdu_bytes()?)? {
+            FspPdu::Common(CommonPdu::BindReturn(ret)) => match ret.result {
+                Ok(ver) => {
+                    self.state.on_bind_return(true)?;
+                    Ok(ver)
+                }
+                Err(diag) => {
+                    let _ = self.state.on_bind_return(false);
+                    Err(rejected_err("FSP BIND", diag))
+                }
+            },
+            FspPdu::Common(CommonPdu::PeerAbort(a)) => {
+                self.state.on_peer_abort();
+                Err(peer_abort_err(a))
+            }
+            other => Err(unexpected_pdu_err("BIND-RETURN", &other)),
+        }
+    }
+
+    /// Sends `FSP-START` with `first_packet_id` and waits for `FSP-START-RETURN`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if start is rejected or state transition is invalid.
+    pub fn start(&mut self, first_packet_id: u32) -> Result<(), SleError> {
+        let invoke_id = self.alloc_invoke_id();
+        self.next_packet_id = first_packet_id;
+        let pdu = FspPdu::StartInvocation(FspStartInvocation {
+            invoker_credentials: make_creds(self.cfg.auth.as_ref()),
+            invoke_id,
+            first_packet_id,
+        });
+        self.transport.send_pdu_with(|enc| pdu.encode_into(enc))?;
+        match FspPdu::decode(self.transport.recv_pdu_bytes()?)? {
+            FspPdu::StartReturn(ret) => match ret.result {
+                Ok(_) => self.state.on_start_return(true),
+                Err(diag) => {
+                    let _ = self.state.on_start_return(false);
+                    Err(rejected_err("FSP START", diag))
+                }
+            },
+            FspPdu::Common(CommonPdu::PeerAbort(a)) => {
+                self.state.on_peer_abort();
+                Err(peer_abort_err(a))
+            }
+            other => Err(unexpected_pdu_err("FSP-START-RETURN", &other)),
+        }
+    }
+
+    /// Validates and transfers a single CCSDS Space Packet, waiting for
+    /// `FSP-TRANSFER-DATA-RETURN`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if not `Active`, `packet_data` fails Space Packet length
+    /// validation, `map_id` exceeds `63`, the provider rejects the transfer, or I/O fails.
+    pub fn transfer_packet(
+        &mut self,
+        packet_data: &[u8],
+        transmission_mode: FspTransmissionMode,
+        map_id: Option<u8>,
+        blocking_usage: bool,
+    ) -> Result<FspTransferDataReturn, SleError> {
+        self.state.on_transfer_data(packet_data)?;
+        validate_map_id(map_id)?;
+        let invoke_id = self.alloc_invoke_id();
+        let packet_id = self.next_packet_id;
+        let creds = make_creds(self.cfg.auth.as_ref());
+        self.transport.send_pdu_with(|enc| {
+            encode_fsp_transfer_data_parts(
+                enc,
+                &TransferDataParts {
+                    invoker_credentials: &creds,
+                    invoke_id,
+                    packet_id,
+                    earliest_transmission_time: None,
+                    latest_transmission_time: None,
+                    delay_time: 0,
+                    transmission_mode,
+                    map_id,
+                    blocking_usage,
+                    packet_data,
+                },
+            )
+        })?;
+        loop {
+            match FspPdu::decode(self.transport.recv_pdu_bytes()?)? {
+                FspPdu::TransferDataReturn(ret) => {
+                    self.state.on_transfer_data_return()?;
+                    if let Err(diag) = ret.result {
+                        return Err(rejected_err("FSP TRANSFER-DATA", diag));
+                    }
+                    self.next_packet_id = ret.packet_id;
+                    return Ok(ret);
+                }
+                FspPdu::AsyncNotify(_) | FspPdu::StatusReport(_) => {}
+                FspPdu::Common(CommonPdu::PeerAbort(a)) => {
+                    self.state.on_peer_abort();
+                    return Err(peer_abort_err(a));
+                }
+                other => return Err(unexpected_pdu_err("FSP-TRANSFER-DATA-RETURN", &other)),
+            }
+        }
+    }
+
+    /// Receives the next FSP PDU from the provider.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on EOF, decode failure, or I/O error.
+    pub fn recv_pdu(&mut self) -> Result<FspPdu, SleError> {
+        let pdu = FspPdu::decode(self.transport.recv_pdu_bytes()?)?;
+        if matches!(pdu, FspPdu::Common(CommonPdu::PeerAbort(_))) {
+            self.state.on_peer_abort();
+        }
+        Ok(pdu)
+    }
+
+    /// Sends `FSP-STOP` and waits for `FSP-STOP-RETURN`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if stop fails or is rejected.
+    pub fn stop(&mut self) -> Result<(), SleError> {
+        let invoke_id = self.alloc_invoke_id();
+        let pdu = FspPdu::StopInvocation(FspStopInvocation {
+            invoker_credentials: make_creds(self.cfg.auth.as_ref()),
+            invoke_id,
+        });
+        self.transport.send_pdu_with(|enc| pdu.encode_into(enc))?;
+        loop {
+            match FspPdu::decode(self.transport.recv_pdu_bytes()?)? {
+                FspPdu::StopReturn(ret) => {
+                    return match ret.result {
+                        Ok(()) => self.state.on_stop_return(true),
+                        Err(diag) => Err(rejected_err("FSP STOP", diag)),
+                    };
+                }
+                FspPdu::AsyncNotify(_) | FspPdu::StatusReport(_) => {}
+                FspPdu::Common(CommonPdu::PeerAbort(a)) => {
+                    self.state.on_peer_abort();
+                    return Err(peer_abort_err(a));
+                }
+                other => return Err(unexpected_pdu_err("FSP-STOP-RETURN", &other)),
+            }
+        }
+    }
+
+    /// Sends `UNBIND` and waits for `UNBIND-RETURN`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if unbind fails.
+    pub fn unbind(&mut self) -> Result<(), SleError> {
+        let pdu = FspPdu::Common(CommonPdu::UnbindInvocation(UnbindInvocation {
+            invoker_credentials: make_creds(self.cfg.auth.as_ref()),
+            unbind_reason: UnbindReason::End,
+        }));
+        self.transport.send_pdu_with(|enc| pdu.encode_into(enc))?;
+        match FspPdu::decode(self.transport.recv_pdu_bytes()?)? {
+            FspPdu::Common(CommonPdu::UnbindReturn(ret)) => {
+                self.state.on_unbind_return()?;
+                ret.result.map_err(|diag| rejected_err("FSP UNBIND", diag))
+            }
+            FspPdu::Common(CommonPdu::PeerAbort(a)) => {
+                self.state.on_peer_abort();
+                Err(peer_abort_err(a))
+            }
+            other => Err(unexpected_pdu_err("UNBIND-RETURN", &other)),
+        }
+    }
+}
+
+/// Synchronous FSP service-provider session (`CCSDS 912.3-B-3`).
+#[derive(Debug)]
+pub struct FspProviderSession {
+    transport: SleTransport,
+    cfg: SessionConfig,
+    state: FspProviderState,
+    buffer_available: u64,
+}
+
+impl FspProviderSession {
+    /// Accepts an incoming TCP stream and validates the TML Context Message.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if socket setup or TML validation fails.
+    pub fn accept(stream: TcpStream, cfg: SessionConfig) -> Result<Self, SleError> {
+        let mut transport = SleTransport::new(stream, &cfg.tml)?;
+        let _ctx = transport.recv_context()?;
+        Ok(Self {
+            transport,
+            cfg,
+            state: FspProviderState::new(),
+            buffer_available: 65_536,
+        })
+    }
+
+    /// Receives and answers a `BIND` invocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if bind or ISP-1 authentication fails.
+    pub fn accept_bind(&mut self) -> Result<BindInvocation, SleError> {
+        let pdu = FspPdu::decode(self.transport.recv_pdu_bytes()?)?;
+        let FspPdu::Common(CommonPdu::BindInvocation(inv)) = pdu else {
+            return Err(unexpected_pdu_err("BIND-INVOCATION", &pdu));
+        };
+        let result = check_bind_invocation(ServiceType::Fsp, &self.cfg, &inv);
+        self.state.on_bind_invocation(result.is_ok())?;
+        let ret = FspPdu::Common(CommonPdu::BindReturn(BindReturn {
+            performer_credentials: make_creds(self.cfg.auth.as_ref()),
+            responder_identifier: self.cfg.local_id.clone(),
+            result,
+        }));
+        self.transport.send_pdu_with(|enc| ret.encode_into(enc))?;
+        match result {
+            Ok(_) => Ok(inv),
+            Err(Diagnostic::AccessDenied) => {
+                Err(SleError::auth_failed("BIND credentials rejected"))
+            }
+            Err(diag) => Err(rejected_err("FSP BIND", diag)),
+        }
+    }
+
+    /// Receives the next FSP PDU from the user.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on EOF, decode failure, or I/O error.
+    pub fn recv_pdu(&mut self) -> Result<FspPdu, SleError> {
+        FspPdu::decode(self.transport.recv_pdu_bytes()?)
+    }
+
+    /// Accepts an `FSP-START` invocation and sends a positive return.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if not `Ready` or sending fails.
+    pub fn accept_start(&mut self, inv: &FspStartInvocation) -> Result<(), SleError> {
+        self.state.on_start_invocation(true)?;
+        let ret = FspPdu::StartReturn(FspStartReturn {
+            performer_credentials: make_creds(self.cfg.auth.as_ref()),
+            invoke_id: inv.invoke_id,
+            result: Ok((CdsTime::now(), None)),
+        });
+        self.transport.send_pdu_with(|enc| ret.encode_into(enc))
+    }
+
+    /// Validates Space Packet framing and sends a positive `FSP-TRANSFER-DATA-RETURN`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if not `Active`, `inv.packet_data` is malformed, or sending fails.
+    pub fn ack_transfer(&mut self, inv: &FspTransferDataInvocation) -> Result<(), SleError> {
+        self.state.on_transfer_data(&inv.packet_data)?;
+        let ret = FspPdu::TransferDataReturn(FspTransferDataReturn {
+            performer_credentials: make_creds(self.cfg.auth.as_ref()),
+            invoke_id: inv.invoke_id,
+            packet_id: inv.packet_id.saturating_add(1),
+            packet_buffer_available: self.buffer_available,
+            result: Ok(()),
+        });
+        self.transport.send_pdu_with(|enc| ret.encode_into(enc))
+    }
+
+    /// Sends a negative `FSP-TRANSFER-DATA-RETURN` with the given diagnostic.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if sending fails.
+    pub fn reject_transfer(
+        &mut self,
+        inv: &FspTransferDataInvocation,
+        diagnostic: Diagnostic,
+    ) -> Result<(), SleError> {
+        let ret = FspPdu::TransferDataReturn(FspTransferDataReturn {
+            performer_credentials: make_creds(self.cfg.auth.as_ref()),
+            invoke_id: inv.invoke_id,
+            packet_id: inv.packet_id,
+            packet_buffer_available: self.buffer_available,
+            result: Err(diagnostic),
+        });
+        self.transport.send_pdu_with(|enc| ret.encode_into(enc))
+    }
+
+    /// Sends an `FSP-ASYNC-NOTIFY` invocation to the user.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if sending fails.
+    pub fn send_async_notify(
+        &mut self,
+        notification: FspNotification,
+        packet_last_processed: Option<u32>,
+        packet_last_ok: Option<u32>,
+        production_status: FspProductionStatus,
+    ) -> Result<(), SleError> {
+        let pdu = FspPdu::AsyncNotify(FspAsyncNotifyInvocation {
+            invoker_credentials: make_creds(self.cfg.auth.as_ref()),
+            notification,
+            packet_last_processed,
+            packet_last_ok,
+            production_status,
+        });
+        self.transport.send_pdu_with(|enc| pdu.encode_into(enc))
+    }
+
+    /// Accepts an `FSP-STOP` invocation and sends a positive return.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if not `Active` or sending fails.
+    pub fn accept_stop(&mut self, inv: &FspStopInvocation) -> Result<(), SleError> {
+        self.state.on_stop_invocation()?;
+        let ret = FspPdu::StopReturn(FspStopReturn {
+            performer_credentials: make_creds(self.cfg.auth.as_ref()),
+            invoke_id: inv.invoke_id,
+            result: Ok(()),
+        });
+        self.transport.send_pdu_with(|enc| ret.encode_into(enc))
+    }
+
+    /// Accepts an `UNBIND` invocation and sends a positive return.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if not `Ready` or sending fails.
+    pub fn accept_unbind(&mut self) -> Result<(), SleError> {
+        self.state.on_unbind_invocation()?;
+        let ret = FspPdu::Common(CommonPdu::UnbindReturn(UnbindReturn {
+            performer_credentials: make_creds(self.cfg.auth.as_ref()),
+            result: Ok(()),
+        }));
+        self.transport.send_pdu_with(|enc| ret.encode_into(enc))
+    }
+
+    /// Sends a `PEER-ABORT` PDU and resets state to `Unbound`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if sending fails.
+    pub fn send_peer_abort(&mut self, diagnostic: PeerAbortDiagnostic) -> Result<(), SleError> {
+        self.state.on_peer_abort();
+        let pdu = FspPdu::Common(CommonPdu::PeerAbort(PeerAbort { diagnostic }));
+        self.transport.send_pdu_with(|enc| pdu.encode_into(enc))
     }
 }
 
