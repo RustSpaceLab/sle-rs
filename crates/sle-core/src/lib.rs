@@ -8,6 +8,7 @@
 //! - **RCF** (`CCSDS 911.2-B-3`) Return Channel Frames PDUs, `GlobalVcId` filtering, and state machines
 //! - **ROCF** (`CCSDS 911.5-B-3`) Return Operational Control Fields PDUs, filtering, and state machines
 //! - **F-CLTU** (`CCSDS 912.1-B-4`) Forward CLTU PDUs and state machines
+//! - **FSP** (`CCSDS 912.3-B-3`) Forward Space Packet PDUs and state machines
 //! - Synchronous `std::net` TCP provider and user session engines
 
 #![forbid(unsafe_code)]
@@ -26,6 +27,7 @@ pub mod ber;
 pub mod cltu;
 pub mod common;
 pub mod error;
+pub mod fsp;
 pub mod raf;
 pub mod rcf;
 pub mod rocf;
@@ -46,6 +48,12 @@ pub use common::{
     ServiceType, UnbindInvocation, UnbindReason, UnbindReturn,
 };
 pub use error::SleError;
+pub use fsp::{
+    FspAsyncNotifyInvocation, FspNotification, FspPdu, FspProductionStatus, FspProviderState,
+    FspStartInvocation, FspStartReturn, FspState, FspStatusReportInvocation, FspStopInvocation,
+    FspStopReturn, FspTransferDataInvocation, FspTransferDataReturn, FspTransmissionMode,
+    FspUserState, SPACE_PACKET_PRIMARY_HEADER_LEN, validate_map_id, validate_space_packet_framing,
+};
 pub use raf::{
     RafNotification, RafPdu, RafProviderState, RafRequestedFrameQuality, RafStartInvocation,
     RafStartReturn, RafState, RafStatusReportInvocation, RafStopInvocation, RafStopReturn,
@@ -67,7 +75,7 @@ pub use tml::{
     read_message_into, write_message, write_message_raw,
 };
 pub use transport::{
-    AuthConfig, CltuProviderSession, CltuUserSession, RafProviderSession, RafUserSession,
-    RcfProviderSession, RcfUserSession, RocfProviderSession, RocfUserSession, SessionConfig,
-    SleTransport, TmlConfig, default_session_config,
+    AuthConfig, CltuProviderSession, CltuUserSession, FspProviderSession, FspUserSession,
+    RafProviderSession, RafUserSession, RcfProviderSession, RcfUserSession, RocfProviderSession,
+    RocfUserSession, SessionConfig, SleTransport, TmlConfig, default_session_config,
 };

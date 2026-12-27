@@ -1,4 +1,4 @@
-//! Real loopback TCP integration tests for RAF, RCF, ROCF, F-CLTU, ISP-1 auth,
+//! Real loopback TCP integration tests for RAF, RCF, ROCF, F-CLTU, FSP, ISP-1 auth,
 //! and malformed BER/TML hardening.
 
 use std::io::{Cursor, Write};
@@ -8,12 +8,13 @@ use std::thread;
 use sle_core::ber::{decode_i64_bytes, decode_u64_bytes};
 use sle_core::{
     AuthConfig, BerDecoder, CLTU_TAIL_SEQUENCE, CltuPdu, CltuProviderSession, CltuUserSession,
-    CommonPdu, FrameQuality, GlobalVcId, MAX_BER_DEPTH, MAX_TML_PAYLOAD_LEN, RafPdu,
-    RafProviderSession, RafRequestedFrameQuality, RafUserSession, RcfPdu, RcfProviderSession,
-    RcfUserSession, RocfControlWordType, RocfPdu, RocfProviderSession, RocfUpdateMode,
-    RocfUserSession, ServiceInstanceId, ServiceType, SleError, TML_CONTEXT_PAYLOAD_LEN,
-    TML_HEADER_LEN, TmlContext, TmlMessageKind, decode_header, default_session_config,
-    read_message, validate_cltu_framing,
+    CommonPdu, Diagnostic, FrameQuality, FspNotification, FspPdu, FspProductionStatus,
+    FspProviderSession, FspTransmissionMode, FspUserSession, GlobalVcId, MAX_BER_DEPTH,
+    MAX_TML_PAYLOAD_LEN, RafPdu, RafProviderSession, RafRequestedFrameQuality, RafUserSession,
+    RcfPdu, RcfProviderSession, RcfUserSession, RocfControlWordType, RocfPdu, RocfProviderSession,
+    RocfUpdateMode, RocfUserSession, ServiceInstanceId, ServiceType, SleError,
+    TML_CONTEXT_PAYLOAD_LEN, TML_HEADER_LEN, TmlContext, TmlMessageKind, decode_header,
+    default_session_config, read_message, validate_cltu_framing, validate_space_packet_framing,
 };
 
 fn tm_frame(scid: u16, vcid: u8, seq: u8) -> Vec<u8> {
@@ -398,6 +399,104 @@ fn rocf_loopback_continuous_mode_keeps_duplicates() -> Result<(), SleError> {
 }
 
 #[test]
+fn fsp_loopback_forwards_space_packets_with_notify_and_reject() -> Result<(), SleError> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let siid = ServiceInstanceId::new("sagr=L10.spack=SP1.fsp=fsp1")?;
+    let auth = AuthConfig::sha256("fsp-op", "packet-secret");
+
+    let pkt_1 = vec![0x18, 0x2A, 0xC0, 0x01, 0x00, 0x03, 0xDE, 0xAD, 0xBE, 0xEF];
+    let pkt_2 = vec![0x18, 0x2A, 0xC0, 0x02, 0x00, 0x01, 0xCA, 0xFE];
+    validate_space_packet_framing(&pkt_1)?;
+    validate_space_packet_framing(&pkt_2)?;
+
+    let provider_siid = siid.clone();
+    let provider_auth = auth.clone();
+    let server = thread::spawn(move || -> Result<Vec<Vec<u8>>, SleError> {
+        let (stream, _) = listener.accept()?;
+        let cfg = default_session_config("FSP-PROVIDER", provider_siid, Some(provider_auth));
+        let mut session = FspProviderSession::accept(stream, cfg)?;
+        let _bind = session.accept_bind()?;
+        let FspPdu::StartInvocation(start) = session.recv_pdu()? else {
+            return Err(SleError::invalid_ber("expected FSP-START"));
+        };
+        session.accept_start(&start)?;
+
+        let FspPdu::TransferData(td1) = session.recv_pdu()? else {
+            return Err(SleError::invalid_ber("expected first FSP-TRANSFER-DATA"));
+        };
+        assert_eq!(
+            td1.transmission_mode,
+            FspTransmissionMode::SequenceControlled
+        );
+        assert_eq!(td1.map_id, Some(2));
+        assert!(td1.blocking_usage);
+        session.send_async_notify(
+            FspNotification::PacketProcessingStarted,
+            Some(td1.packet_id),
+            None,
+            FspProductionStatus::OperationalAdAndBd,
+        )?;
+        session.ack_transfer(&td1)?;
+
+        let FspPdu::TransferData(td2) = session.recv_pdu()? else {
+            return Err(SleError::invalid_ber("expected second FSP-TRANSFER-DATA"));
+        };
+        session.reject_transfer(&td2, Diagnostic::OutOfService)?;
+
+        let FspPdu::StopInvocation(stop) = session.recv_pdu()? else {
+            return Err(SleError::invalid_ber("expected FSP-STOP"));
+        };
+        session.accept_stop(&stop)?;
+        let FspPdu::Common(CommonPdu::UnbindInvocation(_)) = session.recv_pdu()? else {
+            return Err(SleError::invalid_ber("expected UNBIND"));
+        };
+        session.accept_unbind()?;
+        Ok(vec![td1.packet_data, td2.packet_data])
+    });
+
+    let cfg = default_session_config("FSP-USER", siid, Some(auth));
+    let mut user = FspUserSession::connect(addr, cfg)?;
+    let version = user.bind()?;
+    assert_eq!(version, 5);
+    user.start(1)?;
+
+    // Reject malformed Space Packet client-side before transmitting
+    let bad_pkt = [0x18, 0x2A, 0xC0, 0x00, 0x00, 0x05, 0x01];
+    assert!(
+        user.transfer_packet(&bad_pkt, FspTransmissionMode::Expedited, None, false)
+            .is_err()
+    );
+
+    let ack1 = user.transfer_packet(
+        &pkt_1,
+        FspTransmissionMode::SequenceControlled,
+        Some(2),
+        true,
+    )?;
+    assert_eq!(ack1.packet_id, 2);
+    assert!(ack1.result.is_ok());
+
+    let rej2 = user.transfer_packet(&pkt_2, FspTransmissionMode::Expedited, Some(3), false);
+    assert!(matches!(
+        rej2,
+        Err(SleError::Rejected {
+            operation: "FSP TRANSFER-DATA",
+            ..
+        })
+    ));
+
+    user.stop()?;
+    user.unbind()?;
+
+    let received = server
+        .join()
+        .map_err(|_| SleError::invalid_tml("FSP provider thread panicked"))??;
+    assert_eq!(received, vec![pkt_1, pkt_2]);
+    Ok(())
+}
+
+#[test]
 fn malformed_ber_hardening_rejects_hostile_inputs() {
     let cases: &[&[u8]] = &[
         &[],
@@ -425,6 +524,7 @@ fn malformed_ber_hardening_rejects_hostile_inputs() {
         assert!(RcfPdu::decode(raw).is_err());
         assert!(RocfPdu::decode(raw).is_err());
         assert!(CltuPdu::decode(raw).is_err());
+        assert!(FspPdu::decode(raw).is_err());
     }
 
     // Integer boundary / sign / empty hardening
@@ -436,6 +536,7 @@ fn malformed_ber_hardening_rejects_hostile_inputs() {
 
     // ServiceType wire decoding hardening
     assert_eq!(ServiceType::from_wire(7).ok(), Some(ServiceType::Rocf));
+    assert_eq!(ServiceType::from_wire(10).ok(), Some(ServiceType::Fsp));
     assert!(ServiceType::from_wire(2).is_err());
     assert!(ServiceType::from_wire(99).is_err());
 
@@ -447,6 +548,7 @@ fn malformed_ber_hardening_rejects_hostile_inputs() {
         with_trailing.push(0x00);
         assert!(CommonPdu::decode(&with_trailing).is_err());
         assert!(RocfPdu::decode(&with_trailing).is_err());
+        assert!(FspPdu::decode(&with_trailing).is_err());
     }
 
     // Excessive BER nesting depth must return BerDepthExceeded
